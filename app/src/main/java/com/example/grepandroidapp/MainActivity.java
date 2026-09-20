@@ -4,25 +4,40 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.Intent;
-import android.content.SharedPreferences;
+import android.content.ContentValues;
 import android.content.UriPermission;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.text.InputType;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.UnderlineSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.provider.DocumentsContract;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -36,20 +51,38 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Iterator;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 public class MainActivity extends Activity {
     private static final int REQUEST_OPEN_TREE = 1001;
-    private static final String PREFS_NAME = "grep_prefs";
-    private static final String PREF_TREE_URI = "tree_uri";
-    private static final String PREF_DARK_MODE = "dark_mode";
-    private static final String DEFAULT_SEARCH_TEXT = "TODO";
+    private static final String SETTING_TREE_URI = "tree_uri";
+    private static final String SETTING_DARK_MODE = "dark_mode";
+    private static final String SETTING_SEARCH_TEXT = "search_text";
+    private static final String SETTING_FILE_PATTERN = "file_pattern";
+    private static final String SETTING_CONTEXT_BEFORE = "context_before";
+    private static final String SETTING_CONTEXT_AFTER = "context_after";
+    private static final String SETTING_REGEX = "regex";
+    private static final String SETTING_IGNORE_CASE = "ignore_case";
+    private static final String SETTING_WHOLE_WORD = "whole_word";
     private static final String DEFAULT_FILE_PATTERN = "*.txt";
     private static final String DEFAULT_CONTEXT_BEFORE = "2";
     private static final String DEFAULT_CONTEXT_AFTER = "2";
+    private static final int RESULT_RENDER_BATCH_SIZE = 25;
+    private static final long CONTENT_CACHE_LIMIT_BYTES = 50L * 1024L * 1024L;
 
-    private SharedPreferences preferences;
+    private SettingsDatabase settingsDatabase;
+    private Map<String, String> savedSettings;
+    private final ExecutorService searchExecutor = Executors.newCachedThreadPool();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private LinearLayout rootView;
     private LinearLayout headerRow;
     private LinearLayout actionsRow;
@@ -57,6 +90,7 @@ public class MainActivity extends Activity {
     private LinearLayout resultsContainer;
     private EditText searchInput;
     private EditText filePatternInput;
+    private TextView filePatternHelpButton;
     private EditText beforeContextInput;
     private EditText afterContextInput;
     private CheckBox regexCheckbox;
@@ -67,24 +101,35 @@ public class MainActivity extends Activity {
     private TextView filePatternLabelView;
     private TextView beforeContextLabelView;
     private TextView afterContextLabelView;
+    private TextView selectedFolderView;
     private TextView titleView;
     private TextView modeIconView;
     private Switch modeSwitch;
+    private ImageButton chooseFolderButton;
+    private Button searchButton;
+    private Button cancelSearchButton;
+    private Button clearCacheButton;
     private Uri selectedTreeUri;
     private boolean darkMode;
+    private boolean searchInProgress;
+    private int displayedResultCount;
+    private int displayedMatchCount;
+    private SearchSession activeSearch;
+    private Future<?> activeSearchTask;
+    private final FolderCache folderCache = new FolderCache(CONTENT_CACHE_LIMIT_BYTES);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        darkMode = preferences.getBoolean(PREF_DARK_MODE, true);
+        settingsDatabase = new SettingsDatabase(this);
+        savedSettings = settingsDatabase.readAll();
+        darkMode = getSavedBoolean(SETTING_DARK_MODE, true);
         selectedTreeUri = restorePersistedTreeUri();
         setContentView(createContentView());
+        installSettingPersistence();
         applyThemeColors();
-
-        if (selectedTreeUri != null) {
-            statusView.setText("Using saved folder permission. Enter a search and tap Search.");
-        }
+        searchInput.requestFocus();
+        searchInput.setSelection(searchInput.length());
     }
 
     @Override
@@ -101,8 +146,21 @@ public class MainActivity extends Activity {
 
         int flags = data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
         getContentResolver().takePersistableUriPermission(selectedTreeUri, flags);
-        preferences.edit().putString(PREF_TREE_URI, selectedTreeUri.toString()).apply();
+        saveSetting(SETTING_TREE_URI, selectedTreeUri.toString());
+        updateSelectedFolderText();
         searchSelectedTree();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getAction() == MotionEvent.ACTION_DOWN) {
+            View focusedView = getCurrentFocus();
+            if (focusedView instanceof EditText && !isTouchInsideView(event, focusedView)) {
+                hideKeyboard(focusedView);
+                focusedView.clearFocus();
+            }
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     private View createContentView() {
@@ -124,7 +182,7 @@ public class MainActivity extends Activity {
         modeSwitch.setChecked(!darkMode);
         modeSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             darkMode = !isChecked;
-            preferences.edit().putBoolean(PREF_DARK_MODE, darkMode).apply();
+            saveSetting(SETTING_DARK_MODE, Boolean.toString(darkMode));
             applyThemeColors();
         });
         headerRow.addView(modeSwitch);
@@ -147,10 +205,20 @@ public class MainActivity extends Activity {
 
         searchInput = new EditText(this);
         searchInput.setSingleLine(true);
-        searchInput.setText(DEFAULT_SEARCH_TEXT);
+        searchInput.setText(getSavedString(SETTING_SEARCH_TEXT, ""));
         searchInput.setHint("Search text or pattern");
         searchInput.setTextSize(16);
         searchInput.setSelectAllOnFocus(true);
+        searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchInput.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH
+                    || (event != null && event.getKeyCode() == android.view.KeyEvent.KEYCODE_ENTER)) {
+                hideKeyboard(view);
+                searchSelectedTree();
+                return true;
+            }
+            return false;
+        });
         LinearLayout.LayoutParams searchInputParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -161,20 +229,43 @@ public class MainActivity extends Activity {
         filePatternLabelView = createFieldLabel("File endings");
         rootView.addView(filePatternLabelView);
 
+        LinearLayout filePatternRow = new LinearLayout(this);
+        filePatternRow.setOrientation(LinearLayout.HORIZONTAL);
+        filePatternRow.setGravity(Gravity.CENTER_VERTICAL);
+
         filePatternInput = new EditText(this);
         filePatternInput.setSingleLine(true);
-        filePatternInput.setText(DEFAULT_FILE_PATTERN);
+        filePatternInput.setText(getSavedString(SETTING_FILE_PATTERN, DEFAULT_FILE_PATTERN));
         filePatternInput.setHint("*.htm, *.html, *.jsp, *.asp");
         filePatternInput.setTextSize(13);
         filePatternInput.setMinHeight(dp(40));
         filePatternInput.setPadding(dp(8), 0, dp(8), 0);
         filePatternInput.setSelectAllOnFocus(true);
         LinearLayout.LayoutParams fileInputParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(42)
+                0,
+                dp(42),
+                1
         );
-        fileInputParams.setMargins(0, dp(3), 0, dp(8));
-        rootView.addView(filePatternInput, fileInputParams);
+        filePatternRow.addView(filePatternInput, fileInputParams);
+
+        filePatternHelpButton = new TextView(this);
+        filePatternHelpButton.setText("?");
+        filePatternHelpButton.setTextSize(16);
+        filePatternHelpButton.setGravity(Gravity.CENTER);
+        filePatternHelpButton.setClickable(true);
+        filePatternHelpButton.setFocusable(true);
+        filePatternHelpButton.setContentDescription("File endings help");
+        filePatternHelpButton.setOnClickListener(v -> showFilePatternHelp());
+        LinearLayout.LayoutParams helpButtonParams = new LinearLayout.LayoutParams(dp(42), dp(42));
+        helpButtonParams.setMargins(dp(6), 0, 0, 0);
+        filePatternRow.addView(filePatternHelpButton, helpButtonParams);
+
+        LinearLayout.LayoutParams filePatternRowParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        filePatternRowParams.setMargins(0, 0, 0, dp(8));
+        rootView.addView(filePatternRow, filePatternRowParams);
 
         LinearLayout contextRow = new LinearLayout(this);
         contextRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -184,7 +275,7 @@ public class MainActivity extends Activity {
         beforeColumn.setOrientation(LinearLayout.VERTICAL);
         beforeContextLabelView = createFieldLabel("Lines before match");
         beforeColumn.addView(beforeContextLabelView);
-        beforeContextInput = createIntegerInput(DEFAULT_CONTEXT_BEFORE);
+        beforeContextInput = createIntegerInput(getSavedString(SETTING_CONTEXT_BEFORE, DEFAULT_CONTEXT_BEFORE));
         beforeColumn.addView(beforeContextInput, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(42)
@@ -195,7 +286,7 @@ public class MainActivity extends Activity {
         afterColumn.setOrientation(LinearLayout.VERTICAL);
         afterContextLabelView = createFieldLabel("Lines after match");
         afterColumn.addView(afterContextLabelView);
-        afterContextInput = createIntegerInput(DEFAULT_CONTEXT_AFTER);
+        afterContextInput = createIntegerInput(getSavedString(SETTING_CONTEXT_AFTER, DEFAULT_CONTEXT_AFTER));
         afterColumn.addView(afterContextInput, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(42)
@@ -216,12 +307,15 @@ public class MainActivity extends Activity {
         optionsColumn.setGravity(Gravity.CENTER_VERTICAL);
 
         regexCheckbox = createOptionCheckbox("Regex");
+        regexCheckbox.setChecked(getSavedBoolean(SETTING_REGEX, false));
         optionsColumn.addView(regexCheckbox, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
         ignoreCaseCheckbox = createOptionCheckbox("Ignore case");
+        ignoreCaseCheckbox.setChecked(getSavedBoolean(SETTING_IGNORE_CASE, false));
         optionsColumn.addView(ignoreCaseCheckbox, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
 
         wholeWordCheckbox = createOptionCheckbox("Whole word");
+        wholeWordCheckbox.setChecked(getSavedBoolean(SETTING_WHOLE_WORD, false));
         optionsColumn.addView(wholeWordCheckbox, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         rootView.addView(optionsColumn);
 
@@ -234,13 +328,27 @@ public class MainActivity extends Activity {
         );
         actionsParams.setMargins(0, dp(6), 0, 0);
 
-        Button chooseFolderButton = new Button(this);
-        chooseFolderButton.setText("Choose folder");
-        chooseFolderButton.setAllCaps(false);
+        chooseFolderButton = new ImageButton(this);
+        chooseFolderButton.setImageResource(R.drawable.ic_folder);
+        chooseFolderButton.setContentDescription("Choose folder");
+        chooseFolderButton.setBackgroundColor(Color.TRANSPARENT);
         chooseFolderButton.setOnClickListener(v -> openFolderPicker());
-        actionsRow.addView(chooseFolderButton);
+        actionsRow.addView(chooseFolderButton, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
-        Button searchButton = new Button(this);
+        clearCacheButton = new Button(this);
+        clearCacheButton.setText("Cache");
+        clearCacheButton.setAllCaps(false);
+        clearCacheButton.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_delete, 0, 0, 0);
+        clearCacheButton.setCompoundDrawablePadding(dp(4));
+        clearCacheButton.setOnClickListener(v -> clearFolderCache());
+        LinearLayout.LayoutParams clearCacheParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        clearCacheParams.setMargins(dp(4), 0, 0, 0);
+        actionsRow.addView(clearCacheButton, clearCacheParams);
+
+        searchButton = new Button(this);
         searchButton.setText("Search");
         searchButton.setAllCaps(false);
         searchButton.setOnClickListener(v -> searchSelectedTree());
@@ -250,7 +358,25 @@ public class MainActivity extends Activity {
         );
         searchParams.setMargins(dp(8), 0, 0, 0);
         actionsRow.addView(searchButton, searchParams);
+
+        cancelSearchButton = new Button(this);
+        cancelSearchButton.setText("Cancel");
+        cancelSearchButton.setAllCaps(false);
+        cancelSearchButton.setVisibility(View.GONE);
+        cancelSearchButton.setOnClickListener(v -> cancelActiveSearch(true));
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        cancelParams.setMargins(dp(8), 0, 0, 0);
+        actionsRow.addView(cancelSearchButton, cancelParams);
         rootView.addView(actionsRow, actionsParams);
+
+        selectedFolderView = new TextView(this);
+        selectedFolderView.setTextSize(12);
+        selectedFolderView.setPadding(0, dp(2), 0, 0);
+        updateSelectedFolderText();
+        rootView.addView(selectedFolderView);
 
         statusView = new TextView(this);
         statusView.setText("Choose a folder containing matching files.");
@@ -302,7 +428,7 @@ public class MainActivity extends Activity {
     }
 
     private Uri restorePersistedTreeUri() {
-        String savedUri = preferences.getString(PREF_TREE_URI, null);
+        String savedUri = getSavedString(SETTING_TREE_URI, null);
         if (savedUri == null) {
             return null;
         }
@@ -314,7 +440,7 @@ public class MainActivity extends Activity {
             }
         }
 
-        preferences.edit().remove(PREF_TREE_URI).apply();
+        saveSetting(SETTING_TREE_URI, null);
         return null;
     }
 
@@ -324,6 +450,65 @@ public class MainActivity extends Activity {
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
                 | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
         startActivityForResult(intent, REQUEST_OPEN_TREE);
+    }
+
+    private void hideKeyboard(View view) {
+        InputMethodManager inputMethodManager = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (inputMethodManager != null) {
+            inputMethodManager.hideSoftInputFromWindow(view.getWindowToken(), 0);
+        }
+    }
+
+    private void showFilePatternHelp() {
+        TextView helpView = new TextView(this);
+        helpView.setText("Use comma-separated wildcard patterns.\n"
+                + "* matches any number of characters.\n\n"
+                + "All file types: *.*\n"
+                + "One file type: *.txt\n"
+                + "Two file types: *.txt, *.md\n"
+                + "Specific filename: col*rs.txt");
+        helpView.setTextSize(14);
+        helpView.setTextColor(darkMode ? Color.rgb(242, 244, 247) : Color.rgb(25, 25, 25));
+        helpView.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        int popupWidth = Math.min(dp(320), getResources().getDisplayMetrics().widthPixels - dp(40));
+        PopupWindow popup = new PopupWindow(
+                helpView,
+                popupWidth,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                true
+        );
+        popup.setBackgroundDrawable(new ColorDrawable(darkMode ? Color.rgb(34, 38, 44) : Color.WHITE));
+        popup.setElevation(dp(8));
+        popup.setOutsideTouchable(true);
+        popup.showAsDropDown(filePatternHelpButton, -popupWidth + filePatternHelpButton.getWidth(), dp(4));
+    }
+
+    private boolean isTouchInsideView(MotionEvent event, View view) {
+        int[] location = new int[2];
+        view.getLocationOnScreen(location);
+        return event.getRawX() >= location[0]
+                && event.getRawX() <= location[0] + view.getWidth()
+                && event.getRawY() >= location[1]
+                && event.getRawY() <= location[1] + view.getHeight();
+    }
+
+    private void updateSelectedFolderText() {
+        if (selectedFolderView == null) {
+            return;
+        }
+        if (selectedTreeUri == null) {
+            selectedFolderView.setText("No folder selected.");
+            return;
+        }
+        try {
+            String documentId = DocumentsContract.getTreeDocumentId(selectedTreeUri);
+            int separator = documentId.indexOf(':');
+            String path = separator >= 0 ? documentId.substring(separator + 1) : documentId;
+            selectedFolderView.setText("Folder: /" + path);
+        } catch (IllegalArgumentException e) {
+            selectedFolderView.setText("Folder: " + selectedTreeUri);
+        }
     }
 
     private void searchSelectedTree() {
@@ -351,17 +536,79 @@ public class MainActivity extends Activity {
         if (afterContext == null) {
             return;
         }
+
+        cancelActiveSearch(false);
+        Uri treeUri = selectedTreeUri;
+        String filePatternSignature = filePatternInput.getText().toString().trim();
+        boolean buildFileIndex = folderCache.prepare(treeUri, filePatternSignature, fileNameMatcher);
         resultsContainer.removeAllViews();
+        displayedResultCount = 0;
+        displayedMatchCount = 0;
+        searchInProgress = true;
+        chooseFolderButton.setEnabled(false);
+        searchButton.setEnabled(true);
+        cancelSearchButton.setVisibility(View.VISIBLE);
         statusView.setText("Searching...");
 
+        SearchSession session = new SearchSession();
+        activeSearch = session;
+        activeSearchTask = searchExecutor.submit(() -> runSearch(
+                session,
+                treeUri,
+                matcher,
+                fileNameMatcher,
+                beforeContext,
+                afterContext,
+                buildFileIndex,
+                filePatternSignature
+        ));
+    }
+
+    private void runSearch(
+            SearchSession session,
+            Uri treeUri,
+            SearchMatcher matcher,
+            FileNameMatcher fileNameMatcher,
+            int beforeContext,
+            int afterContext,
+            boolean buildFileIndex,
+            String filePatternSignature
+    ) {
         List<SearchResult> results = new ArrayList<>();
+        AtomicInteger scannedFiles = new AtomicInteger();
         try {
-            String rootDocumentId = DocumentsContract.getTreeDocumentId(selectedTreeUri);
-            searchDocumentTree(rootDocumentId, matcher, fileNameMatcher, beforeContext, afterContext, results);
-            renderResults(results);
+            if (buildFileIndex) {
+                String rootDocumentId = DocumentsContract.getTreeDocumentId(treeUri);
+                searchDocumentTree(session, treeUri, rootDocumentId, "", matcher, fileNameMatcher, beforeContext, afterContext, results, scannedFiles);
+                if (!isSearchCancelled(session)) {
+                    folderCache.markIndexComplete(treeUri, filePatternSignature);
+                }
+            } else {
+                searchCachedFiles(session, matcher, beforeContext, afterContext, results, scannedFiles);
+            }
+            if (!isSearchCancelled(session)) {
+                mainHandler.post(() -> finishSearch(session, null));
+            }
         } catch (Exception e) {
-            statusView.setText("Search failed: " + e.getMessage());
+            if (!isSearchCancelled(session)) {
+                mainHandler.post(() -> finishSearch(session, e));
+            }
         }
+    }
+
+    private void finishSearch(SearchSession session, Exception error) {
+        if (isFinishing() || isDestroyed() || activeSearch != session) {
+            return;
+        }
+        if (error != null) {
+            completeSearch(session);
+            statusView.setText("Search failed: " + error.getMessage());
+            return;
+        }
+        statusView.setText(displayedResultCount == 0
+                ? "No matches found."
+                : "Text was found " + displayedMatchCount + " times:");
+        completeSearch(session);
     }
 
     private SearchMatcher createMatcher() {
@@ -467,15 +714,22 @@ public class MainActivity extends Activity {
     }
 
     private void searchDocumentTree(
+            SearchSession session,
+            Uri treeUri,
             String parentDocumentId,
+            String relativeParentPath,
             SearchMatcher matcher,
             FileNameMatcher fileNameMatcher,
             int beforeContext,
             int afterContext,
-            List<SearchResult> results
+            List<SearchResult> results,
+            AtomicInteger scannedFiles
     ) {
+        if (isSearchCancelled(session)) {
+            return;
+        }
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
-                selectedTreeUri,
+                treeUri,
                 parentDocumentId
         );
         String[] projection = new String[]{
@@ -490,36 +744,96 @@ public class MainActivity extends Activity {
             }
 
             while (cursor.moveToNext()) {
+                if (isSearchCancelled(session)) {
+                    return;
+                }
                 String documentId = cursor.getString(0);
                 String displayName = cursor.getString(1);
                 String mimeType = cursor.getString(2);
+                String relativePath = relativeParentPath.isEmpty()
+                        ? displayName
+                        : relativeParentPath + "/" + displayName;
 
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mimeType)) {
-                    searchDocumentTree(documentId, matcher, fileNameMatcher, beforeContext, afterContext, results);
+                    searchDocumentTree(session, treeUri, documentId, relativePath, matcher, fileNameMatcher, beforeContext, afterContext, results, scannedFiles);
                 } else if (displayName != null && fileNameMatcher.matches(displayName)) {
                     Uri documentUri = DocumentsContract.buildDocumentUriUsingTree(
-                            selectedTreeUri,
+                            treeUri,
                             documentId
                     );
-                    searchTextFile(documentUri, displayName, matcher, beforeContext, afterContext, results);
+                    CachedFile cachedFile = folderCache.getOrAddFile(documentUri, displayName, relativePath);
+                    int resultStartIndex = results.size();
+                    searchCachedFile(session, cachedFile, matcher, beforeContext, afterContext, results);
+                    publishNewResults(session, results, resultStartIndex);
+                    int count = scannedFiles.incrementAndGet();
+                    if (count % 25 == 0) {
+                        mainHandler.post(() -> {
+                            if (activeSearch == session && !session.cancelled) {
+                                statusView.setText("Searching... " + count + " files scanned.");
+                            }
+                        });
+                    }
                 }
             }
         }
     }
 
-    private void searchTextFile(Uri documentUri, String fileName, SearchMatcher matcher, int beforeContext, int afterContext, List<SearchResult> results) {
-        ContentResolver resolver = getContentResolver();
-        try (InputStream inputStream = resolver.openInputStream(documentUri)) {
-            if (inputStream == null) {
+    private void searchCachedFiles(
+            SearchSession session,
+            SearchMatcher matcher,
+            int beforeContext,
+            int afterContext,
+            List<SearchResult> results,
+            AtomicInteger scannedFiles
+    ) {
+        for (CachedFile cachedFile : folderCache.getIndexedFiles()) {
+            if (isSearchCancelled(session)) {
                 return;
             }
+            int resultStartIndex = results.size();
+            searchCachedFile(session, cachedFile, matcher, beforeContext, afterContext, results);
+            publishNewResults(session, results, resultStartIndex);
+            int count = scannedFiles.incrementAndGet();
+            if (count % 25 == 0) {
+                mainHandler.post(() -> {
+                    if (activeSearch == session && !session.cancelled) {
+                        statusView.setText("Searching cached index... " + count + " files searched.");
+                    }
+                });
+            }
+        }
+    }
 
-            List<String> lines = readLines(inputStream);
+    private void publishNewResults(SearchSession session, List<SearchResult> results, int startIndex) {
+        for (int index = startIndex; index < results.size(); index += RESULT_RENDER_BATCH_SIZE) {
+            int endIndex = Math.min(index + RESULT_RENDER_BATCH_SIZE, results.size());
+            List<SearchResult> batch = new ArrayList<>(results.subList(index, endIndex));
+            mainHandler.post(() -> showResultBatch(session, batch));
+        }
+    }
+
+    private void searchCachedFile(SearchSession session, CachedFile cachedFile, SearchMatcher matcher, int beforeContext, int afterContext, List<SearchResult> results) {
+        List<String> lines = folderCache.getContent(cachedFile);
+        if (lines == null) {
+            lines = readFileLines(session, cachedFile.uri);
+            if (lines == null || isSearchCancelled(session)) {
+                return;
+            }
+            folderCache.cacheContent(cachedFile, lines);
+        }
+
+        if (isSearchCancelled(session)) {
+            return;
+        }
+        {
             int currentStart = -1;
             int currentEnd = -1;
             List<MatchLine> currentMatches = new ArrayList<>();
 
             for (int i = 0; i < lines.size(); i++) {
+                if (isSearchCancelled(session)) {
+                    return;
+                }
                 List<MatchRange> ranges = matcher.findMatches(lines.get(i));
                 if (ranges.isEmpty()) {
                     continue;
@@ -533,7 +847,7 @@ public class MainActivity extends Activity {
                 } else if (start <= currentEnd + 1) {
                     currentEnd = Math.max(currentEnd, end);
                 } else {
-                    addMergedResult(lines, currentStart, currentEnd, currentMatches, fileName, documentUri, results);
+                    addMergedResult(lines, currentStart, currentEnd, currentMatches, cachedFile.fileName, cachedFile.relativePath, cachedFile.uri, results);
                     currentStart = start;
                     currentEnd = end;
                     currentMatches.clear();
@@ -542,10 +856,20 @@ public class MainActivity extends Activity {
             }
 
             if (currentStart != -1) {
-                addMergedResult(lines, currentStart, currentEnd, currentMatches, fileName, documentUri, results);
+                addMergedResult(lines, currentStart, currentEnd, currentMatches, cachedFile.fileName, cachedFile.relativePath, cachedFile.uri, results);
             }
+        }
+    }
+
+    private List<String> readFileLines(SearchSession session, Uri documentUri) {
+        ContentResolver resolver = getContentResolver();
+        try (InputStream inputStream = resolver.openInputStream(documentUri)) {
+            if (inputStream == null) {
+                return null;
+            }
+            return readLines(inputStream, session);
         } catch (IOException ignored) {
-            // Unreadable files are skipped so one bad file does not stop the whole search.
+            return null;
         }
     }
 
@@ -555,6 +879,7 @@ public class MainActivity extends Activity {
             int end,
             List<MatchLine> matchedLines,
             String fileName,
+            String relativePath,
             Uri documentUri,
             List<SearchResult> results
     ) {
@@ -580,33 +905,84 @@ public class MainActivity extends Activity {
         SpannableString spannableSnippet = new SpannableString(snippet.toString());
         for (MatchRange range : snippetRanges) {
             spannableSnippet.setSpan(new UnderlineSpan(), range.start, range.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            spannableSnippet.setSpan(new StyleSpan(Typeface.BOLD), range.start, range.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            spannableSnippet.setSpan(new ForegroundColorSpan(Color.RED), range.start, range.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
-        results.add(new SearchResult(spannableSnippet, fileName, documentUri));
+        int matchCount = 0;
+        for (MatchLine matchedLine : matchedLines) {
+            matchCount += matchedLine.ranges.size();
+        }
+        results.add(new SearchResult(spannableSnippet, fileName, relativePath, documentUri, matchCount));
     }
 
-    private List<String> readLines(InputStream inputStream) throws IOException {
+    private List<String> readLines(InputStream inputStream, SearchSession session) throws IOException {
         List<String> lines = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(inputStream, StandardCharsets.UTF_8)
         )) {
             String line;
             while ((line = reader.readLine()) != null) {
+                if (isSearchCancelled(session)) {
+                    return null;
+                }
                 lines.add(line);
             }
         }
         return lines;
     }
 
-    private void renderResults(List<SearchResult> results) {
-        if (results.isEmpty()) {
-            statusView.setText("No matches found.");
+    private void showResultBatch(SearchSession session, List<SearchResult> batch) {
+        if (isFinishing() || isDestroyed() || activeSearch != session || session.cancelled) {
             return;
         }
-
-        statusView.setText(results.size() + " result cards found.");
-        for (SearchResult result : results) {
+        for (SearchResult result : batch) {
             resultsContainer.addView(createResultCard(result));
+            displayedMatchCount += result.matchCount;
         }
+        displayedResultCount += batch.size();
+        if (searchInProgress) {
+            statusView.setText("Searching... Text was found " + displayedMatchCount + " times.");
+        }
+    }
+
+    private void cancelActiveSearch(boolean showStatus) {
+        SearchSession session = activeSearch;
+        if (session == null) {
+            return;
+        }
+        session.cancelled = true;
+        if (activeSearchTask != null) {
+            activeSearchTask.cancel(true);
+        }
+        completeSearch(session);
+        if (showStatus) {
+            statusView.setText("Search cancelled. Text was found " + displayedMatchCount + " times.");
+        }
+    }
+
+    private void clearFolderCache() {
+        cancelActiveSearch(false);
+        folderCache.clear();
+        resultsContainer.removeAllViews();
+        displayedResultCount = 0;
+        displayedMatchCount = 0;
+        statusView.setText("Cache cleared.");
+    }
+
+    private boolean isSearchCancelled(SearchSession session) {
+        return session.cancelled || Thread.currentThread().isInterrupted();
+    }
+
+    private void completeSearch(SearchSession session) {
+        if (activeSearch != session) {
+            return;
+        }
+        activeSearch = null;
+        activeSearchTask = null;
+        searchInProgress = false;
+        chooseFolderButton.setEnabled(true);
+        searchButton.setEnabled(true);
+        cancelSearchButton.setVisibility(View.GONE);
     }
 
     private View createResultCard(SearchResult result) {
@@ -627,7 +1003,7 @@ public class MainActivity extends Activity {
         card.addView(snippetView);
 
         TextView fileNameView = new TextView(this);
-        fileNameView.setText(result.fileName);
+        fileNameView.setText(".../" + result.relativePath);
         fileNameView.setTextColor(darkMode ? Color.rgb(158, 166, 176) : Color.rgb(115, 115, 115));
         fileNameView.setTextSize(12);
         fileNameView.setPadding(0, dp(10), 0, 0);
@@ -667,6 +1043,7 @@ public class MainActivity extends Activity {
         filePatternLabelView.setTextColor(secondaryText);
         beforeContextLabelView.setTextColor(secondaryText);
         afterContextLabelView.setTextColor(secondaryText);
+        selectedFolderView.setTextColor(secondaryText);
         regexCheckbox.setTextColor(text);
         ignoreCaseCheckbox.setTextColor(text);
         wholeWordCheckbox.setTextColor(text);
@@ -676,6 +1053,8 @@ public class MainActivity extends Activity {
         filePatternInput.setTextColor(text);
         filePatternInput.setHintTextColor(secondaryText);
         filePatternInput.setBackgroundColor(inputBackground);
+        filePatternHelpButton.setTextColor(text);
+        filePatternHelpButton.setBackground(createHelpButtonBackground(inputBackground));
         beforeContextInput.setTextColor(text);
         beforeContextInput.setHintTextColor(secondaryText);
         beforeContextInput.setBackgroundColor(inputBackground);
@@ -708,8 +1087,229 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void installSettingPersistence() {
+        watchTextSetting(searchInput, SETTING_SEARCH_TEXT);
+        watchTextSetting(filePatternInput, SETTING_FILE_PATTERN);
+        watchTextSetting(beforeContextInput, SETTING_CONTEXT_BEFORE);
+        watchTextSetting(afterContextInput, SETTING_CONTEXT_AFTER);
+        regexCheckbox.setOnCheckedChangeListener((buttonView, isChecked) ->
+                saveSetting(SETTING_REGEX, Boolean.toString(isChecked)));
+        ignoreCaseCheckbox.setOnCheckedChangeListener((buttonView, isChecked) ->
+                saveSetting(SETTING_IGNORE_CASE, Boolean.toString(isChecked)));
+        wholeWordCheckbox.setOnCheckedChangeListener((buttonView, isChecked) ->
+                saveSetting(SETTING_WHOLE_WORD, Boolean.toString(isChecked)));
+    }
+
+    private void watchTextSetting(EditText input, String key) {
+        input.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence value, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence value, int start, int before, int count) {
+                saveSetting(key, value.toString());
+            }
+
+            @Override
+            public void afterTextChanged(Editable value) {
+            }
+        });
+    }
+
+    private String getSavedString(String key, String defaultValue) {
+        String value = savedSettings.get(key);
+        return value == null ? defaultValue : value;
+    }
+
+    private boolean getSavedBoolean(String key, boolean defaultValue) {
+        return Boolean.parseBoolean(getSavedString(key, Boolean.toString(defaultValue)));
+    }
+
+    private void saveSetting(String key, String value) {
+        if (value == null) {
+            savedSettings.remove(key);
+        } else {
+            savedSettings.put(key, value);
+        }
+        settingsDatabase.write(key, value);
+    }
+
+    @Override
+    protected void onDestroy() {
+        searchExecutor.shutdownNow();
+        settingsDatabase.close();
+        super.onDestroy();
+    }
+
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable createHelpButtonBackground(int fillColor) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(fillColor);
+        background.setCornerRadius(dp(4));
+        return background;
+    }
+
+    private static class SettingsDatabase extends SQLiteOpenHelper {
+        private static final String DATABASE_NAME = "grep_settings.db";
+        private static final int DATABASE_VERSION = 1;
+        private static final String TABLE_SETTINGS = "settings";
+
+        SettingsDatabase(Activity activity) {
+            super(activity.getApplicationContext(), DATABASE_NAME, null, DATABASE_VERSION);
+        }
+
+        @Override
+        public void onCreate(SQLiteDatabase database) {
+            database.execSQL("CREATE TABLE " + TABLE_SETTINGS + " (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        }
+
+        @Override
+        public void onUpgrade(SQLiteDatabase database, int oldVersion, int newVersion) {
+        }
+
+        Map<String, String> readAll() {
+            Map<String, String> settings = new HashMap<>();
+            try (Cursor cursor = getReadableDatabase().query(
+                    TABLE_SETTINGS,
+                    new String[]{"key", "value"},
+                    null,
+                    null,
+                    null,
+                    null,
+                    null
+            )) {
+                while (cursor.moveToNext()) {
+                    settings.put(cursor.getString(0), cursor.getString(1));
+                }
+            }
+            return settings;
+        }
+
+        void write(String key, String value) {
+            SQLiteDatabase database = getWritableDatabase();
+            if (value == null) {
+                database.delete(TABLE_SETTINGS, "key = ?", new String[]{key});
+                return;
+            }
+            ContentValues values = new ContentValues();
+            values.put("key", key);
+            values.put("value", value);
+            database.insertWithOnConflict(TABLE_SETTINGS, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+        }
+    }
+
+    private static class SearchSession {
+        volatile boolean cancelled;
+    }
+
+    private static class CachedFile {
+        final Uri uri;
+        final String fileName;
+        final String relativePath;
+        List<String> lines;
+        long contentSizeBytes;
+
+        CachedFile(Uri uri, String fileName, String relativePath) {
+            this.uri = uri;
+            this.fileName = fileName;
+            this.relativePath = relativePath;
+        }
+    }
+
+    private static class FolderCache {
+        private final long contentLimitBytes;
+        private final LinkedHashMap<String, CachedFile> indexedFiles = new LinkedHashMap<>();
+        private String treeUri;
+        private String filePatternSignature;
+        private long cachedContentBytes;
+        private boolean indexComplete;
+
+        FolderCache(long contentLimitBytes) {
+            this.contentLimitBytes = contentLimitBytes;
+        }
+
+        synchronized boolean prepare(Uri selectedTreeUri, String patternSignature, FileNameMatcher fileNameMatcher) {
+            String selectedTreeUriString = selectedTreeUri.toString();
+            if (!selectedTreeUriString.equals(treeUri)) {
+                clear();
+                treeUri = selectedTreeUriString;
+            }
+            if (!patternSignature.equals(filePatternSignature)) {
+                removeFilesNotMatching(fileNameMatcher);
+                filePatternSignature = patternSignature;
+                indexComplete = false;
+            }
+            return !indexComplete;
+        }
+
+        synchronized void markIndexComplete(Uri selectedTreeUri, String patternSignature) {
+            if (selectedTreeUri.toString().equals(treeUri)
+                    && patternSignature.equals(filePatternSignature)) {
+                indexComplete = true;
+            }
+        }
+
+        synchronized CachedFile getOrAddFile(Uri uri, String fileName, String relativePath) {
+            String key = uri.toString();
+            CachedFile cachedFile = indexedFiles.get(key);
+            if (cachedFile == null) {
+                cachedFile = new CachedFile(uri, fileName, relativePath);
+                indexedFiles.put(key, cachedFile);
+            }
+            return cachedFile;
+        }
+
+        synchronized List<CachedFile> getIndexedFiles() {
+            return new ArrayList<>(indexedFiles.values());
+        }
+
+        synchronized List<String> getContent(CachedFile cachedFile) {
+            return cachedFile.lines;
+        }
+
+        synchronized void cacheContent(CachedFile cachedFile, List<String> lines) {
+            if (indexedFiles.get(cachedFile.uri.toString()) != cachedFile || cachedFile.lines != null) {
+                return;
+            }
+            long sizeBytes = estimateContentSize(lines);
+            if (cachedContentBytes + sizeBytes > contentLimitBytes) {
+                return;
+            }
+            cachedFile.lines = lines;
+            cachedFile.contentSizeBytes = sizeBytes;
+            cachedContentBytes += sizeBytes;
+        }
+
+        synchronized void clear() {
+            indexedFiles.clear();
+            treeUri = null;
+            filePatternSignature = null;
+            cachedContentBytes = 0;
+            indexComplete = false;
+        }
+
+        private void removeFilesNotMatching(FileNameMatcher fileNameMatcher) {
+            Iterator<Map.Entry<String, CachedFile>> iterator = indexedFiles.entrySet().iterator();
+            while (iterator.hasNext()) {
+                CachedFile cachedFile = iterator.next().getValue();
+                if (!fileNameMatcher.matches(cachedFile.fileName)) {
+                    cachedContentBytes -= cachedFile.contentSizeBytes;
+                    iterator.remove();
+                }
+            }
+        }
+
+        private long estimateContentSize(List<String> lines) {
+            long sizeBytes = 32L + (long) lines.size() * 16L;
+            for (String line : lines) {
+                sizeBytes += 40L + (long) line.length() * 2L;
+            }
+            return sizeBytes;
+        }
     }
 
     private interface SearchMatcher {
@@ -743,12 +1343,16 @@ public class MainActivity extends Activity {
     private static class SearchResult {
         final CharSequence snippet;
         final String fileName;
+        final String relativePath;
         final Uri uri;
+        final int matchCount;
 
-        SearchResult(CharSequence snippet, String fileName, Uri uri) {
+        SearchResult(CharSequence snippet, String fileName, String relativePath, Uri uri, int matchCount) {
             this.snippet = snippet;
             this.fileName = fileName;
+            this.relativePath = relativePath;
             this.uri = uri;
+            this.matchCount = matchCount;
         }
     }
 }
